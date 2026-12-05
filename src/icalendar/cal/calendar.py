@@ -98,11 +98,33 @@ class Calendar(Component):
         cls, st: bytes | str | Path, multiple: Literal[True]
     ) -> list[Calendar]: ...
 
+    @overload
+    @classmethod
+    def from_ical(
+        cls,
+        st: bytes,
+        multiple: Literal[False] = False,
+        *,
+        public_busy: Literal[True],
+    ) -> Calendar: ...
+
+    @overload
+    @classmethod
+    def from_ical(
+        cls,
+        st: bytes | str | Path,
+        multiple: Literal[False] = False,
+        *,
+        public_busy: Literal[False] = False,
+    ) -> Calendar: ...
+
     @classmethod
     def from_ical(
         cls,
         st: bytes | str | Path,
         multiple: bool = False,
+        *,
+        public_busy: bool = False,
     ) -> Calendar | list[Calendar]:
         """Parse iCalendar data into Calendar instances.
 
@@ -114,10 +136,23 @@ class Calendar(Component):
             st: iCalendar data as bytes or string, or a path to an iCalendar file as
                 :class:`pathlib.Path` or string.
             multiple: If ``True``, returns list. If ``False``, returns single calendar.
+            public_busy: If ``True``, parse only the strict public half-hour
+                busy calendar format.  In this mode ``st`` must be ``bytes``
+                and ``multiple`` must be false.  No file is read and no
+                timezone cache is used.
 
         Returns:
             Calendar or list of Calendars
         """
+        if public_busy:
+            if multiple is not False or not isinstance(st, bytes):
+                raise ValueError(
+                    "Public busy calendars require bytes and multiple=False"
+                )
+            from icalendar.public_busy import parse_public_busy
+
+            return parse_public_busy(st)
+
         if isinstance(st, Path):
             st = st.read_bytes()
         elif isinstance(st, str) and "\n" not in st and "\r" not in st:
@@ -166,6 +201,68 @@ class Calendar(Component):
                 )
             )
         return comps[0]
+
+    def to_ical(self, sorted: bool = True, *, public_busy: bool = False) -> bytes:
+        """Serialize the calendar.
+
+        With ``public_busy=False`` (the default), this behaves exactly like
+        :meth:`Component.to_ical() <icalendar.cal.component.Component.to_ical>`.
+
+        With ``public_busy=True``, the current object is validated against
+        the strict public half-hour busy format and written in canonical
+        form.
+        """
+        if public_busy:
+            from icalendar.public_busy import serialize_public_busy
+
+            return serialize_public_busy(self)
+        return super().to_ical(sorted=sorted)
+
+    def to_public_busy(
+        self,
+        start: datetime,
+        end: datetime,
+        *,
+        uid: str,
+        stamp: datetime,
+    ) -> Calendar:
+        """Project direct ``VFREEBUSY`` busy periods into a public calendar.
+
+        The window ``[start, end)`` uses UTC whole-second datetimes aligned
+        to UTC half-hour boundaries.  Only non-``FREE`` ``FREEBUSY`` periods
+        in direct ``VFREEBUSY`` components contribute.  Every half-hour cell
+        with positive-length overlap is published; adjacent occupied cells
+        are merged.
+
+        The source calendar is not modified, and the returned calendar is
+        independent of it.
+
+        Example:
+
+        .. code-block:: python
+
+            from datetime import datetime, timezone
+            from icalendar import Calendar
+
+            source = Calendar.from_ical(source_ics)
+            public = source.to_public_busy(
+                datetime(2024, 1, 1, 0, 0, tzinfo=timezone.utc),
+                datetime(2024, 1, 2, 0, 0, tzinfo=timezone.utc),
+                uid="public-1",
+                stamp=datetime(2024, 1, 1, 12, 0, tzinfo=timezone.utc),
+            )
+            public_bytes = public.to_ical(public_busy=True)
+            restored = Calendar.from_ical(public_bytes, public_busy=True)
+        """
+        from icalendar.public_busy import project_public_busy
+
+        return project_public_busy(
+            self,
+            start,
+            end,
+            uid=uid,
+            stamp=stamp,
+        )
 
     @property
     def events(self) -> list[Event]:
