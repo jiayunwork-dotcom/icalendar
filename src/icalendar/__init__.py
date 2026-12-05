@@ -42,6 +42,10 @@ from icalendar.error import (
     JCalParsingError,
     LocalTimezoneMissing,
 )
+from icalendar.local_alarms import (
+    LocalAlarms,
+    LocalAlarmTime,
+)
 
 # Parameters and helper methods for splitting and joining string with escaped
 # chars.
@@ -131,6 +135,8 @@ __all__ = [
     "InvalidCalendar",
     "JCalParsingError",
     "Journal",
+    "LocalAlarmTime",
+    "LocalAlarms",
     "LocalTimezoneMissing",
     "NFields",
     "Parameters",

@@ -25,6 +25,7 @@ Submodules
    icalendar.compatibility
    icalendar.enums
    icalendar.error
+   icalendar.local_alarms
    icalendar.param
    icalendar.parser_tools
    icalendar.tools

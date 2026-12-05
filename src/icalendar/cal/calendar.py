@@ -29,11 +29,13 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
     from datetime import date, datetime
 
+    from icalendar.alarms import AlarmTime
     from icalendar.cal.availability import Availability
     from icalendar.cal.event import Event
     from icalendar.cal.free_busy import FreeBusy
     from icalendar.cal.journal import Journal
     from icalendar.cal.todo import Todo
+    from icalendar.local_alarms import AlarmStateEntry, LocalAlarms
 
 
 class Calendar(Component):
@@ -81,6 +83,13 @@ class Calendar(Component):
         "NAME",  # RFC 7986
     )
 
+    _local_alarm_state: list[AlarmStateEntry] | None
+    """The local alarm state of the calendar.
+
+    This is ``None`` unless the calendar was opened with
+    ``local_alarm_state``, see :meth:`from_ical`.
+    """
+
     @classmethod
     def example(cls, name: str = "example") -> Calendar:
         """Return the calendar example with the given name."""
@@ -89,7 +98,11 @@ class Calendar(Component):
     @overload
     @classmethod
     def from_ical(
-        cls, st: bytes | str | Path, multiple: Literal[False] = False
+        cls,
+        st: bytes | str | Path,
+        multiple: Literal[False] = False,
+        *,
+        local_alarm_state: Iterable[Sequence[str]] | None = None,
     ) -> Calendar: ...
 
     @overload
@@ -116,6 +129,7 @@ class Calendar(Component):
         multiple: Literal[False] = False,
         *,
         public_busy: Literal[False] = False,
+        local_alarm_state: Iterable[Sequence[str]] | None = None,
     ) -> Calendar: ...
 
     @classmethod
@@ -125,6 +139,7 @@ class Calendar(Component):
         multiple: bool = False,
         *,
         public_busy: bool = False,
+        local_alarm_state: Iterable[Sequence[str]] | None = None,
     ) -> Calendar | list[Calendar]:
         """Parse iCalendar data into Calendar instances.
 
@@ -140,10 +155,22 @@ class Calendar(Component):
                 busy calendar format.  In this mode ``st`` must be ``bytes``
                 and ``multiple`` must be false.  No file is read and no
                 timezone cache is used.
+            local_alarm_state: If not ``None``, enable local acknowledgment
+                of alarms for the single ``VCALENDAR`` parsed.  This is an
+                iterable of ``[component, parent UID, alarm UID, trigger]``
+                entries as returned by :meth:`export_alarm_state`, taken from
+                local, trusted storage.  See :mod:`icalendar.local_alarms`.
 
         Returns:
             Calendar or list of Calendars
         """
+        if local_alarm_state is not None:
+            if public_busy or multiple:
+                raise ValueError("Local alarm state is limited to a single VCALENDAR.")
+            from icalendar.local_alarms import validate_alarm_state
+
+            local_alarm_state = validate_alarm_state(local_alarm_state)
+
         if public_busy:
             if multiple is not False or not isinstance(st, bytes):
                 raise ValueError(
@@ -181,7 +208,10 @@ class Calendar(Component):
                         # rely on the cache
                         # for those forward references to produce the correct result.
                         # See test_create_america_new_york_forward_reference.
-                        return Component.from_ical(st, multiple)
+                        result = Component.from_ical(st, multiple)
+                        if local_alarm_state is not None:
+                            cls._enable_local_alarm_state(result, local_alarm_state)
+                        return result
                 else:
                     all_timezones_so_far = False
 
@@ -200,7 +230,23 @@ class Calendar(Component):
                     "Found no components where exactly one is required", st
                 )
             )
-        return comps[0]
+        calendar = comps[0]
+        if local_alarm_state is not None:
+            cls._enable_local_alarm_state(calendar, local_alarm_state)
+        return calendar
+
+    @staticmethod
+    def _enable_local_alarm_state(
+        calendar: Component, local_alarm_state: Iterable[Sequence[str]]
+    ) -> None:
+        """Attach a validated local alarm state to a single VCALENDAR."""
+        if not isinstance(calendar, Calendar):
+            raise ValueError(  # noqa: TRY004 - the contract requires ValueError
+                "Local alarm state is limited to a single VCALENDAR."
+            )
+        from icalendar.local_alarms import enable_local_alarm_state
+
+        enable_local_alarm_state(calendar, local_alarm_state)
 
     def to_ical(self, sorted: bool = True, *, public_busy: bool = False) -> bytes:
         """Serialize the calendar.
@@ -321,6 +367,126 @@ class Calendar(Component):
         Use :py:meth:`Component.add_component <icalendar.cal.component.Component.add_component>`.
         """
         return self.walk("VFREEBUSY")
+
+    @property
+    def alarms(self) -> LocalAlarms:
+        """The alarm times of this calendar with local acknowledgment.
+
+        This is only available if the calendar was opened with
+        ``local_alarm_state``, see :meth:`from_ical` and
+        :mod:`icalendar.local_alarms`.
+
+        Only the direct ``VALARM`` components of the direct ``VEVENT``
+        and ``VTODO`` children take part, and ``RRULE`` is not expanded.
+        ``DTSTAMP``, ``ACKNOWLEDGED``, ``X-MOZ-LASTACK`` and
+        ``X-MOZ-SNOOZE-TIME`` neither trigger nor acknowledge alarms:
+        the acknowledgment state comes from local, trusted storage.
+
+        Example:
+            The synced ``DTSTAMP`` acknowledges the alarm, so without a
+            local alarm state, no alarm is active:
+
+            >>> from icalendar import Calendar
+            >>> ics = '''BEGIN:VCALENDAR
+            ... VERSION:2.0
+            ... PRODID:-//Example//EN
+            ... BEGIN:VEVENT
+            ... UID:meeting-1
+            ... DTSTAMP:20241202T120000Z
+            ... DTSTART:20241202T100000Z
+            ... DTEND:20241202T110000Z
+            ... BEGIN:VALARM
+            ... UID:reminder-1
+            ... ACTION:DISPLAY
+            ... TRIGGER:-PT30M
+            ... END:VALARM
+            ... END:VEVENT
+            ... END:VCALENDAR
+            ... '''
+            >>> len(Calendar.from_ical(ics).events[0].alarms.active)
+            0
+
+            With a local alarm state, the synced ``DTSTAMP`` does not
+            confirm the reminder:
+
+            >>> calendar = Calendar.from_ical(ics, local_alarm_state=[])
+            >>> times = calendar.alarms.times
+            >>> len(times)
+            1
+            >>> times[0].trigger.strftime("%Y%m%dT%H%M%SZ")
+            '20241202T093000Z'
+            >>> len(calendar.alarms.active)
+            1
+
+            Acknowledge the alarm and reopen the calendar with the
+            exported state:
+
+            >>> calendar.acknowledge_alarm(times[0])
+            True
+            >>> calendar.acknowledge_alarm(times[0])  # already acknowledged
+            False
+            >>> calendar.alarms.active
+            []
+            >>> times[0].is_active()  # the fetched AlarmTime keeps its state
+            True
+            >>> state = calendar.export_alarm_state()
+            >>> state
+            [['VEVENT', 'meeting-1', 'reminder-1', '20241202T093000Z']]
+            >>> reopened = Calendar.from_ical(calendar.to_ical(), local_alarm_state=state)
+            >>> len(reopened.alarms.times)
+            1
+            >>> reopened.alarms.active
+            []
+
+        Raises:
+            ValueError: If the calendar was not opened with
+                ``local_alarm_state``, or if a UID or trigger of the
+                calendar does not conform to the rules.
+        """
+        from icalendar.local_alarms import compute_local_alarms
+
+        return compute_local_alarms(self)
+
+    def export_alarm_state(self) -> list[list[str]]:
+        """Return the local alarm state of this calendar as an independent list.
+
+        Each entry is ``[component, parent UID, alarm UID, trigger]``
+        with the component name ``VEVENT`` or ``VTODO`` and the UTC
+        trigger time in the format ``YYYYMMDDTHHMMSSZ``.  Entries that
+        do not match a current alarm trigger are kept.
+
+        The returned list can be stored locally and handed back as
+        ``local_alarm_state`` to :meth:`from_ical` the next time the
+        calendar is opened.  Modifying it does not change this calendar.
+
+        Raises:
+            ValueError: If the calendar was not opened with
+                ``local_alarm_state``.
+        """
+        from icalendar.local_alarms import export_alarm_state
+
+        return export_alarm_state(self)
+
+    def acknowledge_alarm(self, alarm_time: AlarmTime) -> bool:
+        """Acknowledge one alarm time of this calendar locally.
+
+        Parameters:
+            alarm_time: An :class:`~icalendar.alarms.AlarmTime` obtained
+                from this calendar's ``alarms.times``.
+
+        Returns:
+            ``True`` if this is a new acknowledgment, ``False`` if the
+            alarm time was already acknowledged.
+
+        Raises:
+            ValueError: If the calendar was not opened with
+                ``local_alarm_state``, or if the alarm time does not
+                point to a current trigger of this calendar.  The
+                acknowledgments stay unchanged then.
+        """
+        from icalendar.local_alarms import acknowledge_alarm
+
+        return acknowledge_alarm(self, alarm_time)
 
     def get_used_tzids(self) -> set[str]:
         """The set of TZIDs in use.

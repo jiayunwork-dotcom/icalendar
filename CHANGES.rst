@@ -21,6 +21,24 @@ Upgrading from 6.x to 7.x should have **no complications for most developers**, 
 
 We still recommend checking out the new features and giving feedback in the repository.
 
+Unreleased
+----------
+
+New features
+~~~~~~~~~~~~
+
+- Added local acknowledgment of alarms, so a synced ``DTSTAMP`` no longer
+  marks unconfirmed reminders as acknowledged.
+  :meth:`Calendar.from_ical() <icalendar.cal.calendar.Calendar.from_ical>`
+  accepts a ``local_alarm_state`` from local, trusted storage,
+  :attr:`Calendar.alarms <icalendar.cal.calendar.Calendar.alarms>` computes
+  the trigger times of a single ``VCALENDAR``,
+  :meth:`Calendar.acknowledge_alarm() <icalendar.cal.calendar.Calendar.acknowledge_alarm>`
+  confirms a trigger locally, and
+  :meth:`Calendar.export_alarm_state() <icalendar.cal.calendar.Calendar.export_alarm_state>`
+  returns the state to store away for the next time the calendar is opened.
+  See :mod:`icalendar.local_alarms`.
+
 7.0.3 (2026-03-03)
 ------------------
 
