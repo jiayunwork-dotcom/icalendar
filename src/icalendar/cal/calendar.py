@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import uuid
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, overload
+from typing import TYPE_CHECKING, Literal, cast, overload
 
 from icalendar.attr import (
     CONCEPTS_TYPE_SETTER,
@@ -23,11 +23,17 @@ from icalendar.cal.component import Component
 from icalendar.cal.examples import get_example
 from icalendar.cal.timezone import Timezone
 from icalendar.error import IncompleteComponent
+from icalendar.timezone.isolated import (
+    apply_timezone_resolution,
+    build_timezone_index,
+    iter_local_datetime_cells,
+    validate_timezone_definitions,
+)
 from icalendar.version import __version__
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
-    from datetime import date, datetime
+    from datetime import date
 
     from icalendar.cal.availability import Availability
     from icalendar.cal.event import Event
@@ -81,6 +87,16 @@ class Calendar(Component):
         "NAME",  # RFC 7986
     )
 
+    def __init__(self, *args, **kwargs):
+        """Create an empty calendar."""
+        super().__init__(*args, **kwargs)
+        # State of the isolated-timezone import.  Calendars created directly
+        # (rather than imported with isolated_timezones=True) keep these
+        # defaults and reject replace_timezone().
+        self._isolated_timezones: bool = False
+        self._isolated_timezone_definitions: dict[str, Timezone] = {}
+        self._replaced_timezones: set[str] = set()
+
     @classmethod
     def example(cls, name: str = "example") -> Calendar:
         """Return the calendar example with the given name."""
@@ -89,13 +105,34 @@ class Calendar(Component):
     @overload
     @classmethod
     def from_ical(
-        cls, st: bytes | str | Path, multiple: Literal[False] = False
+        cls,
+        st: bytes | str,
+        multiple: Literal[False] = False,
+        *,
+        isolated_timezones: Literal[True],
+        public_busy: Literal[False] = False,
     ) -> Calendar: ...
 
     @overload
     @classmethod
     def from_ical(
-        cls, st: bytes | str | Path, multiple: Literal[True]
+        cls,
+        st: bytes | str | Path,
+        multiple: Literal[False] = False,
+        *,
+        isolated_timezones: Literal[False] = False,
+        public_busy: Literal[False] = False,
+    ) -> Calendar: ...
+
+    @overload
+    @classmethod
+    def from_ical(
+        cls,
+        st: bytes | str | Path,
+        multiple: Literal[True],
+        *,
+        isolated_timezones: Literal[False] = False,
+        public_busy: Literal[False] = False,
     ) -> list[Calendar]: ...
 
     @overload
@@ -108,22 +145,13 @@ class Calendar(Component):
         public_busy: Literal[True],
     ) -> Calendar: ...
 
-    @overload
-    @classmethod
-    def from_ical(
-        cls,
-        st: bytes | str | Path,
-        multiple: Literal[False] = False,
-        *,
-        public_busy: Literal[False] = False,
-    ) -> Calendar: ...
-
     @classmethod
     def from_ical(
         cls,
         st: bytes | str | Path,
         multiple: bool = False,
         *,
+        isolated_timezones: bool = False,
         public_busy: bool = False,
     ) -> Calendar | list[Calendar]:
         """Parse iCalendar data into Calendar instances.
@@ -133,9 +161,19 @@ class Calendar(Component):
         forward-reference resolution and VTIMEZONE caching.
 
         Parameters:
-            st: iCalendar data as bytes or string, or a path to an iCalendar file as
-                :class:`pathlib.Path` or string.
-            multiple: If ``True``, returns list. If ``False``, returns single calendar.
+            st: iCalendar data as bytes or string, or a path to an iCalendar
+                file as :class:`pathlib.Path` or string.
+            multiple: If ``True``, returns list. If ``False``, returns single
+                calendar.
+            isolated_timezones: If ``True``, resolve the TZID references only
+                against the VTIMEZONE components contained in the parsed
+                calendar.  The calendar must be a single VCALENDAR given as
+                ``str`` or ``bytes`` (paths are not accepted) and
+                ``multiple`` and ``public_busy`` must be ``False``.  A TZID
+                without a local definition is looked up in
+                :mod:`zoneinfo`; the global custom timezone cache is neither
+                read nor written.  If ``False``, the calendar is imported
+                with the usual global timezone resolution rules.
             public_busy: If ``True``, parse only the strict public half-hour
                 busy calendar format.  In this mode ``st`` must be ``bytes``
                 and ``multiple`` must be false.  No file is read and no
@@ -152,6 +190,20 @@ class Calendar(Component):
             from icalendar.public_busy import parse_public_busy
 
             return parse_public_busy(st)
+
+        if not isinstance(isolated_timezones, bool):
+            raise ValueError("isolated_timezones must be a boolean.")  # noqa: TRY004
+        if isolated_timezones:
+            if multiple is not False or public_busy is not False:
+                raise ValueError(
+                    "Isolated calendars require multiple=False and public_busy=False."
+                )
+            if not isinstance(st, (str, bytes)):
+                raise ValueError(
+                    "Isolated calendars accept str or bytes calendar text "
+                    "only, not paths."
+                )
+            return cls._from_ical_isolated(st)
 
         if isinstance(st, Path):
             st = st.read_bytes()
@@ -179,7 +231,8 @@ class Calendar(Component):
                         # observed do end up in
                         # the timezone cache. So simply re-running from_ical will
                         # rely on the cache
-                        # for those forward references to produce the correct result.
+                        # for those forward references to produce the correct
+                        # result.
                         # See test_create_america_new_york_forward_reference.
                         return Component.from_ical(st, multiple)
                 else:
@@ -202,6 +255,35 @@ class Calendar(Component):
             )
         return comps[0]
 
+    @classmethod
+    def _from_ical_isolated(cls, st: str | bytes) -> Calendar:
+        """Parse a single VCALENDAR with isolated timezone resolution."""
+        from icalendar.cal.component import SuspendTimezoneCaching
+
+        with SuspendTimezoneCaching():
+            comps = Component.from_ical(st, multiple=True)
+        if len(comps) > 1:
+            raise ValueError(
+                cls._format_error(
+                    "Found multiple components where only one is allowed", st
+                )
+            )
+        if len(comps) < 1:
+            raise ValueError(
+                cls._format_error(
+                    "Found no components where exactly one is required", st
+                )
+            )
+        calendar = cast("Calendar", comps[0])
+        if calendar.name != "VCALENDAR":
+            raise ValueError(cls._format_error("Expected a VCALENDAR component", st))
+        definitions = validate_timezone_definitions(calendar)
+        timezones = build_timezone_index(definitions)
+        apply_timezone_resolution(calendar, timezones)
+        calendar._isolated_timezones = True
+        calendar._isolated_timezone_definitions = definitions
+        return calendar
+
     def to_ical(self, sorted: bool = True, *, public_busy: bool = False) -> bytes:
         """Serialize the calendar.
 
@@ -217,6 +299,133 @@ class Calendar(Component):
 
             return serialize_public_busy(self)
         return super().to_ical(sorted=sorted)
+
+    def replace_timezone(self, zone: Timezone, *, approve) -> bool:
+        """Replace one of the calendar's own VTIMEZONE definitions.
+
+        This is only available on calendars imported with
+        ``Calendar.from_ical(text, isolated_timezones=True)``.  The
+        replacement is applied only when the ``approve`` callback accepts it
+        and the timezone has not already been replaced since the import.
+
+        Parameters:
+            zone: The new VTIMEZONE component.  Its ``TZID`` must match the
+                TZID of a VTIMEZONE contained in the calendar; the TZID text
+                itself is preserved.
+            approve: A callable invoked as
+                ``approve(old_bytes, new_bytes)`` where ``old_bytes`` is the
+                ``to_ical()`` output of the definition currently in effect
+                and ``new_bytes`` is the ``to_ical()`` output of ``zone`` at
+                the time this method was called.  It must return ``True`` for
+                the replacement to take effect.  If it raises, the exception
+                is propagated unchanged and nothing is modified.
+
+        Returns:
+            ``True`` when the replacement was applied, ``False`` when the
+            callback rejected it or the TZID was already replaced.
+
+        Raises:
+            ValueError: If the calendar was not imported in isolated mode,
+                ``zone`` is not a :class:`Timezone`, its TZID has no local
+                definition, ``approve`` is not callable, or the new
+                definition cannot be converted to a timezone.
+        """
+        if not getattr(self, "_isolated_timezones", False):
+            raise ValueError(
+                "replace_timezone() requires a calendar imported with "
+                "isolated_timezones=True."
+            )
+        if not isinstance(zone, Timezone):
+            raise ValueError(  # noqa: TRY004
+                "zone must be a Timezone (VTIMEZONE) component."
+            )
+        if not callable(approve):
+            raise ValueError("approve must be callable.")  # noqa: TRY004
+        tzid_values = zone.get("TZID")
+        if tzid_values is None:
+            raise ValueError("The new Timezone has no TZID property.")
+        if isinstance(tzid_values, list):
+            if len(tzid_values) != 1 or not str(tzid_values[0]):
+                raise ValueError(
+                    "The new Timezone must have exactly one non-empty TZID."
+                )
+            tzid = str(tzid_values[0])
+        else:
+            tzid = str(tzid_values)
+            if not tzid:
+                raise ValueError(
+                    "The new Timezone must have exactly one non-empty TZID."
+                )
+
+        definitions: dict[str, Timezone] = self._isolated_timezone_definitions
+        if tzid not in definitions:
+            raise ValueError(f"No local VTIMEZONE definition for TZID {tzid!r}.")
+
+        replaced: set[str] = self._replaced_timezones
+        if tzid in replaced:
+            return False
+
+        old_component = definitions[tzid]
+        old_bytes = old_component.to_ical()
+        new_bytes = zone.to_ical()
+
+        # Exceptions raised by the callback propagate unchanged and nothing
+        # is modified.
+        if approve(old_bytes, new_bytes) is not True:
+            return False
+
+        # Validate the replacement before touching the calendar: it must be a
+        # well-formed, unique definition convertible to a timezone.
+        candidate_index = self.subcomponents.index(old_component)
+        self.subcomponents[candidate_index] = zone
+        try:
+            self._validate_replacement(definitions)
+        except BaseException:
+            self.subcomponents[candidate_index] = old_component
+            raise
+
+        definitions[tzid] = zone
+        replaced.add(tzid)
+        self._rebind_timezone(tzid, zone)
+        return True
+
+    def _validate_replacement(
+        self,
+        definitions: dict[str, Timezone],
+    ) -> None:
+        """Validate the swapped-in VTIMEZONE or raise for rollback."""
+        from icalendar.timezone.isolated import (
+            validate_timezone_definitions as _validate,
+        )
+
+        current = _validate(self)
+        if set(current) != set(definitions):
+            raise ValueError("The replacement must keep the set of TZID definitions.")
+        build_timezone_index(current)
+
+    def _rebind_timezone(self, tzid: str, zone: Timezone) -> None:
+        """Rebind the matching local DATE-TIME values to the new definition.
+
+        Wall-clock values and TZID parameters are preserved; only the
+        ``tzinfo`` attached to the datetime objects changes.
+        """
+        from icalendar.timezone.isolated import _localize
+
+        timezones = build_timezone_index({tzid: zone})
+        tzinfo = timezones[tzid]
+        for cell, cell_tzid in iter_local_datetime_cells(self):
+            if cell_tzid != tzid:
+                continue
+            if isinstance(cell.dt, tuple):
+                start, end_or_duration = cell.dt
+                start = _localize(start.replace(tzinfo=None), tzinfo)
+                if isinstance(end_or_duration, datetime):
+                    end_or_duration = _localize(
+                        end_or_duration.replace(tzinfo=None), tzinfo
+                    )
+                cell.dt = (start, end_or_duration)
+            else:
+                cell.dt = _localize(cell.dt.replace(tzinfo=None), tzinfo)
 
     def to_public_busy(
         self,

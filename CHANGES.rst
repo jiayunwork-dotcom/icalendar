@@ -21,6 +21,21 @@ Upgrading from 6.x to 7.x should have **no complications for most developers**, 
 
 We still recommend checking out the new features and giving feedback in the repository.
 
+Unreleased
+----------
+
+New features
+~~~~~~~~~~~~
+
+- Added ``Calendar.from_ical(text, isolated_timezones=True)`` to import a
+  single VCALENDAR whose TZID references are resolved only against its own
+  direct VTIMEZONE components (verbatim TZID matching, forward references
+  allowed, :mod:`zoneinfo` fallback, no global timezone cache access).
+- Added ``Calendar.replace_timezone(zone, approve=...)`` for calendars
+  imported in isolated mode: an approved VTIMEZONE replacement that swaps
+  the definition and rebinds the matching local DATE-TIME values while
+  preserving wall-clock values and TZID parameters.
+
 7.0.3 (2026-03-03)
 ------------------
 

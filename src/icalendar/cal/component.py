@@ -39,6 +39,29 @@ if TYPE_CHECKING:
 
 _marker = []
 
+# Counter for the parsing contexts that must not touch the global custom
+# timezone cache (isolated timezone imports).
+_timezone_caching_suspensions = 0
+
+
+def _timezone_caching_disabled() -> bool:
+    """Whether global VTIMEZONE caching is currently suspended."""
+    return _timezone_caching_suspensions > 0
+
+
+class SuspendTimezoneCaching:
+    """Context manager that suspends the global VTIMEZONE cache."""
+
+    def __enter__(self):
+        global _timezone_caching_suspensions  # noqa: PLW0603
+        _timezone_caching_suspensions += 1
+        return self
+
+    def __exit__(self, *args):
+        global _timezone_caching_suspensions  # noqa: PLW0603
+        _timezone_caching_suspensions -= 1
+        return False
+
 
 class Component(CaselessDict):
     """Base class for calendar components.
@@ -525,7 +548,11 @@ class Component(CaselessDict):
                     comps.append(component)
                 else:
                     stack[-1].add_component(component)
-                if vals == "VTIMEZONE" and "TZID" in component:
+                if (
+                    vals == "VTIMEZONE"
+                    and "TZID" in component
+                    and not _timezone_caching_disabled()
+                ):
                     tzp.cache_timezone_component(component)
             # we are adding properties to the current top of the stack
             else:

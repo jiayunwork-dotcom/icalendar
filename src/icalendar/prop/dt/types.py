@@ -97,9 +97,12 @@ class vDDDTypes(TimeBase):
             return vDatetime.from_ical(ical, timezone=timezone)
         if len(ical) == 8:
             if timezone:
-                tzinfo = tzp.timezone(timezone)
-                if tzinfo is not None:
-                    return to_datetime(vDate.from_ical(ical)).replace(tzinfo=tzinfo)
+                from icalendar.cal.component import _timezone_caching_disabled
+
+                if not _timezone_caching_disabled():
+                    tzinfo = tzp.timezone(timezone)
+                    if tzinfo is not None:
+                        return to_datetime(vDate.from_ical(ical)).replace(tzinfo=tzinfo)
             return vDate.from_ical(ical)
         if len(ical) in (6, 7):
             return vTime.from_ical(ical)

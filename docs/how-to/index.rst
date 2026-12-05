@@ -8,6 +8,7 @@ How to guides
     install
     upgrade
     usage
+    isolated-timezones
     parse-errors
     attendees
     custom-components

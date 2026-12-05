@@ -112,10 +112,13 @@ class vDatetime(TimeBase):
         """Create a datetime from the RFC string."""
         tzinfo = None
         if isinstance(timezone, str):
-            tzinfo = tzp.timezone(timezone)
+            from icalendar.cal.component import _timezone_caching_disabled
+
+            # Isolated imports must not read the global custom timezone
+            # cache; the caller rebinds the datetimes locally afterwards.
+            tzinfo = None if _timezone_caching_disabled() else tzp.timezone(timezone)
         elif timezone is not None:
             tzinfo = timezone
-
         try:
             timetuple = (
                 int(ical[:4]),  # year
